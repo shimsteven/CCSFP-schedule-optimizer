@@ -320,7 +320,8 @@ class App(ctk.CTk):
         self.search_state: dict = {}
         self.search_out: dict = {}
         self._pref_sig = None
-        self._comp_vars: dict[tuple[str, str], tk.BooleanVar] = {}
+        self._comp_vars: dict[str, tk.BooleanVar] = {}
+        self._subject_parts: dict[str, set[tuple[str, str]]] = defaultdict(set)
         self._section_values: list[str] = []
         self._filter_values = ["All sections"]
         self._redraw_job = None
@@ -976,34 +977,40 @@ class App(ctk.CTk):
 
     # --- subjects panel
     def refresh_components_panel(self):
+        # One entry per SUBJECT: a subject's LEC and LAB are always taken together,
+        # so ticking / unticking a subject covers every part of it.
         sections_of = defaultdict(set)
+        self._subject_parts = defaultdict(set)
         for r in self.rows:
-            sections_of[(r.subject, r.part)].add(r.section)
-        self.excluded &= set(sections_of)
+            sections_of[r.subject].add(r.section)
+            self._subject_parts[r.subject].add((r.subject, r.part))
+        self.excluded &= {k for ks in self._subject_parts.values() for k in ks}
         for w in self.sub_scroll.winfo_children():
             w.destroy()
         self._comp_vars = {}
-        for key in sorted(sections_of):
-            var = tk.BooleanVar(value=key not in self.excluded)
-            self._comp_vars[key] = var
+        for subject in sorted(sections_of, key=str.lower):
+            keys = self._subject_parts[subject]
+            var = tk.BooleanVar(value=not keys <= self.excluded)
+            self._comp_vars[subject] = var
             row = ctk.CTkFrame(self.sub_scroll, fg_color="transparent")
             row.pack(fill="x", pady=2)
-            ctk.CTkCheckBox(row, text=comp_label(key), variable=var, font=F(13), text_color=TEXT,
+            ctk.CTkCheckBox(row, text=subject, variable=var, font=F(13), text_color=TEXT,
                             checkbox_width=20, checkbox_height=20, corner_radius=6,
                             fg_color=ACCENT, hover_color=ACCENT_HOVER,
-                            command=lambda k=key: self._toggle_component(k)).pack(side="left")
-            label(row, f"{len(sections_of[key])} sec", 11, muted=True).pack(side="right", padx=(8, 4))
+                            command=lambda s=subject: self._toggle_component(s)).pack(side="left")
+            label(row, f"{len(sections_of[subject])} sec", 11, muted=True).pack(side="right", padx=(8, 4))
 
-    def _toggle_component(self, key):
-        if self._comp_vars[key].get():
-            self.excluded.discard(key)
+    def _toggle_component(self, subject):
+        keys = self._subject_parts[subject]
+        if self._comp_vars[subject].get():
+            self.excluded -= keys
         else:
-            self.excluded.add(key)
+            self.excluded |= keys
 
     def set_all_components(self, on):
-        self.excluded = set() if on else set(self._comp_vars)
-        for key, var in self._comp_vars.items():
-            var.set(key not in self.excluded)
+        self.excluded = set() if on else {k for ks in self._subject_parts.values() for k in ks}
+        for subject, var in self._comp_vars.items():
+            var.set(on)
 
     # --- preferences panel
     def sections_by_year(self):

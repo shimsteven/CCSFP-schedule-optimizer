@@ -177,7 +177,8 @@ class App(tk.Tk):
         self.search_state: dict = {}
         self.search_out: dict = {}
         self._pref_sig = None
-        self._comp_keys: dict[str, tuple[str, str]] = {}
+        self._comp_keys: dict[str, str] = {}
+        self._subject_keys: dict[str, set[tuple[str, str]]] = {}
         self._redraw_job = None
 
         self._build_menu()
@@ -664,7 +665,7 @@ class App(tk.Tk):
         cols = ("use", "subject", "part", "n")
         self.sub_tree = ttk.Treeview(mid, columns=cols, show="headings", height=16, selectmode="none")
         for c, (text, w, anchor) in zip(cols, [("", 34, "center"), ("Subject", 140, "w"),
-                                               ("Type", 50, "w"), ("Sections", 74, "center")]):
+                                               ("Type", 90, "w"), ("Sections", 74, "center")]):
             self.sub_tree.heading(c, text=text)
             self.sub_tree.column(c, width=w, anchor=anchor, stretch=False)
         self.sub_tree.pack(fill="y", expand=True)
@@ -731,31 +732,44 @@ class App(tk.Tk):
 
     # --- subjects panel
     def refresh_components_panel(self):
+        # One row per SUBJECT: a subject's LEC and LAB are always taken together,
+        # so ticking / unticking a subject covers every part of it.
         sections_of = defaultdict(set)
+        parts_of = defaultdict(set)
         for r in self.rows:
-            sections_of[(r.subject, r.part)].add(r.section)
-        self.excluded &= set(sections_of)
+            sections_of[r.subject].add(r.section)
+            parts_of[r.subject].add(r.part)
+        self._subject_keys = {s: {(s, p) for p in parts} for s, parts in parts_of.items()}
+        self.excluded &= {k for ks in self._subject_keys.values() for k in ks}
         self.sub_tree.delete(*self.sub_tree.get_children())
         self._comp_keys = {}
-        for i, key in enumerate(sorted(sections_of)):
+        for i, subject in enumerate(sorted(sections_of, key=str.lower)):
             iid = str(i)
-            self._comp_keys[iid] = key
+            self._comp_keys[iid] = subject
+            types = " + ".join(p for p in PARTS if p in parts_of[subject])
             self.sub_tree.insert("", "end", iid=iid, values=(
-                "☐" if key in self.excluded else "☑", key[0], key[1], len(sections_of[key])))
+                self._tick(subject), subject, types, len(sections_of[subject])))
+
+    def _tick(self, subject):
+        return "☐" if self._subject_keys[subject] <= self.excluded else "☑"
 
     def toggle_component(self, event):
         iid = self.sub_tree.identify_row(event.y)
         if not iid:
             return "break"
-        key = self._comp_keys[iid]
-        self.excluded.symmetric_difference_update({key})
-        self.sub_tree.set(iid, "use", "☐" if key in self.excluded else "☑")
+        subject = self._comp_keys[iid]
+        keys = self._subject_keys[subject]
+        if keys <= self.excluded:
+            self.excluded -= keys
+        else:
+            self.excluded |= keys
+        self.sub_tree.set(iid, "use", self._tick(subject))
         return "break"
 
     def set_all_components(self, on):
-        self.excluded = set() if on else set(self._comp_keys.values())
-        for iid, key in self._comp_keys.items():
-            self.sub_tree.set(iid, "use", "☐" if key in self.excluded else "☑")
+        self.excluded = set() if on else {k for ks in self._subject_keys.values() for k in ks}
+        for iid, subject in self._comp_keys.items():
+            self.sub_tree.set(iid, "use", self._tick(subject))
 
     # --- preferences panel
     def sections_by_year(self):
