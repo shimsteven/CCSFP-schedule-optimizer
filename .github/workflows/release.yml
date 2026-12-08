@@ -11,7 +11,7 @@ on:
         required: false
         type: string
       release:
-        description: "Publish a release (leave unticked to just build the exes as artifacts)"
+        description: "Publish a release (leave unticked to just build the binaries as artifacts)"
         required: true
         type: boolean
         default: false
@@ -60,8 +60,61 @@ jobs:
           path: dist/${{ matrix.name }}.exe
           if-no-files-found: error
 
+  build-linux:
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ScheduleOptimizer-Classic
+            script: src/schedule_optimizer_gui.py
+            extra_args: ""
+          - name: ScheduleOptimizer-Modern
+            script: src/schedule_optimizer_ctk.py
+            extra_args: "--collect-all customtkinter"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system packages
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            python3 python3-venv python3-tk binutils xvfb xauth fonts-dejavu-core
+
+      - name: Install dependencies
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install -r requirements.txt pyinstaller
+
+      - name: Build binary
+        run: |
+          .venv/bin/pyinstaller --onefile --clean \
+            --name "${{ matrix.name }}" \
+            ${{ matrix.extra_args }} \
+            "${{ matrix.script }}"
+
+      # A GUI that is still running after 10 s (timeout exit code 124) started fine.
+      - name: Smoke test
+        run: |
+          code=0
+          xvfb-run -a timeout 10 "dist/${{ matrix.name }}" || code=$?
+          [ "$code" -eq 124 ] || { echo "App exited early with code $code"; exit 1; }
+
+      # tar keeps the executable bit, which artifacts and release downloads drop
+      - name: Package
+        run: tar -czf "${{ matrix.name }}-linux-x86_64.tar.gz" -C dist "${{ matrix.name }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}-linux
+          path: ${{ matrix.name }}-linux-x86_64.tar.gz
+          if-no-files-found: error
+
   release:
-    needs: build
+    needs: [build, build-linux]
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release)
     runs-on: ubuntu-latest
     steps:
@@ -88,5 +141,7 @@ jobs:
         with:
           tag_name: ${{ steps.tag.outputs.name }}
           target_commitish: ${{ github.sha }}   # creates the tag on this commit if it doesn't exist yet
-          files: dist/*.exe
+          files: |
+            dist/*.exe
+            dist/*.tar.gz
           generate_release_notes: true
