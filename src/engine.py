@@ -179,14 +179,58 @@ def make_points(rankings):
     return points
 
 
+NO_SECTION = "(none)"
+
+
+def set_my_section(rankings, old, new):
+    """Return new rankings with `new` ranked #1 for its year and `old` (the previous pick) removed."""
+    out = {y: list(r) for y, r in rankings.items()}
+    for section in (old, new):
+        if section and section != NO_SECTION:
+            y = year_of(section)
+            out[y] = [s for s in out.get(y, []) if s != section]
+    if new and new != NO_SECTION:
+        out[year_of(new)].insert(0, new)
+    return {y: r for y, r in out.items() if r}
+
+
+def with_skipped(priority):
+    """
+    Priority order to start from when skipping is switched on: 'skipped' goes below conflicts
+    and preferences (so a course can be dropped to gain them) and above 'days' (so a course
+    is never dropped merely to save a trip to school).
+    """
+    return [c for c in priority if c not in ("skipped", "days")] + ["skipped", "days"]
+
+
+def preset_order(name, prefs, allow_skip=False, my_year=None):
+    """The quick presets.  `prefs` are the 'pref:<year>' entries in their current order."""
+    prefs = list(prefs)
+    if name == "mine":
+        mine = f"pref:{my_year}"
+        order = ["conflict"] + ([mine] if mine in prefs else []) + [p for p in prefs if p != mine]
+        return order + (["skipped"] if allow_skip else []) + ["days"]
+    skip = ["skipped"] if allow_skip else []
+    return {"default": ["conflict", *skip, "days", *prefs],
+            "days": [*skip, "days", "conflict", *prefs],
+            "prefs": [*prefs, "conflict", *skip, "days"]}[name]
+
+
 def search(comps, rankings, priority, limit, max_conflict_min=None, max_days=None,
-           stop=None, state=None):
+           stop=None, state=None, keys=None, optional=(), max_skip=None):
     """
     Branch-and-bound over every way of assigning each component to one section.
     Returns (best, nodes, cancelled) where best = sorted [(key, idxs)], best first.
 
+    Subjects named in `optional` may also be left out entirely (all of their parts
+    together), at most `max_skip` of them (None = no cap).  `keys` from
+    build_components is then required, and a skipped part has index -1.  The number
+    of skipped subjects is the 'skipped' criterion.  A schedule with nothing in it
+    is never returned.
+
     Every ranking criterion is turned into a 'cost' that can only grow as more
-    components are assigned (conflict minutes, days used, preference points lost).
+    components are decided (conflict minutes, days used, preference points lost,
+    subjects skipped).
     The costs are packed into ONE integer in priority order (mixed radix), so
     comparing two schedules is a single integer comparison and the running cost
     of a partial schedule is a valid lower bound for pruning.
@@ -195,14 +239,32 @@ def search(comps, rankings, priority, limit, max_conflict_min=None, max_days=Non
     points = make_points(rankings)
     active_years = [y for y, r in rankings.items() if r]
 
+    # skip_end[k] = index just past subject k's parts, if k is the first part of an optional subject
+    skip_end = [None] * n
+    if optional:
+        if keys is None:
+            raise ValueError("search() needs `keys` when `optional` subjects are given")
+        k = 0
+        for subject, group in itertools.groupby(keys, key=lambda key: key[0]):
+            size = len(list(group))
+            if subject in optional:
+                skip_end[k] = k + size
+            k += size
+    cap = sum(end is not None for end in skip_end)
+    if max_skip is not None:
+        cap = max(0, min(cap, max_skip))
+
     order = []
     for c in priority:
-        ok = c in ("conflict", "days") or (c.startswith("pref:") and c[5:] in active_years)
+        ok = (c in ("conflict", "days") or (c == "skipped" and cap)
+              or (c.startswith("pref:") and c[5:] in active_years))
         if ok and c not in order:
             order.append(c)
     for c in ("conflict", "days", *[f"pref:{y}" for y in active_years]):
         if c not in order:
             order.append(c)
+    if cap and "skipped" not in order:      # cautious default: only conflicts justify skipping
+        order.insert(order.index("conflict") + 1, "skipped")
     pyears = [c[5:] for c in order if c.startswith("pref:")]
 
     base = [[internal_overlap(m) for _, m in c] for c in comps]
@@ -216,14 +278,15 @@ def search(comps, rankings, priority, limit, max_conflict_min=None, max_days=Non
         for k in range(n)
     ]
     # preference "deficit" = points lost versus the best option of that component
-    pdef = {}
+    pdef, ptop = {}, {}
     for y in pyears:
-        rows_ = []
+        rows_, tops = [], []
         for k in range(n):
             pts = [points(sec) if year_of(sec) == y else 0 for sec, _ in comps[k]]
             mx = max(pts)
             rows_.append([mx - p for p in pts])
-        pdef[y] = rows_
+            tops.append(mx)             # skipping a part loses all of its points
+        pdef[y], ptop[y] = rows_, tops
 
     conflict_bound = 1 + sum(
         max(base[k]) + sum(max(max(row) for row in pair[k][i]) for i in range(k))
@@ -231,7 +294,9 @@ def search(comps, rankings, priority, limit, max_conflict_min=None, max_days=Non
     )
     radix = {"conflict": conflict_bound, "days": len(DAY_ORDER) + 1}
     for y in pyears:
-        radix[f"pref:{y}"] = 1 + sum(max(row) for row in pdef[y])
+        radix[f"pref:{y}"] = 1 + sum(ptop[y])
+    if cap:
+        radix["skipped"] = cap + 1
     weight, w = {}, 1
     for c in reversed(order):
         weight[c] = w
@@ -242,6 +307,12 @@ def search(comps, rankings, priority, limit, max_conflict_min=None, max_days=Non
         for k in range(n)
     ]
 
+    skipterm = [0] * n
+    for k, end in enumerate(skip_end):
+        if cap and end is not None:
+            skipterm[k] = weight["skipped"] + sum(
+                ptop[y][j] * weight[f"pref:{y}"] for y in pyears for j in range(k, end))
+
     max_c = float("inf") if max_conflict_min is None else max_conflict_min
     max_d = len(DAY_ORDER) if max_days is None else max_days
     len0 = len(comps[0])
@@ -249,7 +320,7 @@ def search(comps, rankings, priority, limit, max_conflict_min=None, max_days=Non
 
     best, idx, nodes = [], [0] * n, 0
 
-    def dfs(k, acc, conflict, mask):
+    def dfs(k, acc, conflict, mask, skips):
         nonlocal nodes
         nodes += 1
         if not nodes & 0x3FFF:
@@ -261,28 +332,37 @@ def search(comps, rankings, priority, limit, max_conflict_min=None, max_days=Non
         if len(best) == limit and key >= best[-1][0]:   # ties lose (later in product order)
             return
         if k == n:
+            if skips and all(a < 0 for a in idx):    # "take nothing" is not a schedule
+                return
             bisect.insort(best, (key, tuple(idx)))
             if len(best) > limit:
                 best.pop()
             return
+        end = skip_end[k]
+        if end is not None and skips < cap:
+            # Tried first so that ties resolve in tuple order (-1 sorts before any section).
+            idx[k:end] = [-1] * (end - k)
+            dfs(end, acc + skipterm[k], conflict, mask, skips + 1)
         prev_rows, ck, bk, mk, pk = pair[k], comps[k], base[k], masks[k], prefterm[k]
         for a in range(len(ck)):
             c = conflict + bk[a]
             for i in range(k):
-                c += prev_rows[i][idx[i]][a]
+                j = idx[i]
+                if j >= 0:
+                    c += prev_rows[i][j][a]
             if c > max_c:
                 continue
             m = mask | mk[a]
             if popcount(m) > max_d:
                 continue
             idx[k] = a
-            if k < 2 and state is not None:
+            if k < 2 and state is not None and idx[0] >= 0:
                 state["progress"] = (idx[0] + (a / len1 if k == 1 else 0)) / len0
-            dfs(k + 1, acc + (c - conflict) * wc + pk[a], c, m)
+            dfs(k + 1, acc + (c - conflict) * wc + pk[a], c, m, skips)
 
     cancelled = False
     try:
-        dfs(0, 0, 0, 0)
+        dfs(0, 0, 0, 0, 0)
     except Cancelled:
         cancelled = True
     if state is not None:
@@ -294,8 +374,11 @@ def search(comps, rankings, priority, limit, max_conflict_min=None, max_days=Non
 
 def describe(entry, keys, comps, rankings):
     points = make_points(rankings)
-    assignment, meetings = [], []
+    assignment, meetings, skipped = [], [], set()
     for k, a in enumerate(entry[1]):
+        if a < 0:
+            skipped.add(keys[k][0])
+            continue
         sec, mtgs = comps[k][a]
         assignment.append((keys[k], sec))
         meetings.extend(mtgs)
@@ -310,7 +393,7 @@ def describe(entry, keys, comps, rankings):
                   for k in range(len(comps)))
         prefs[y] = (got, top)
     return {"conflict": conflict, "days": len(days_used), "days_used": days_used, "prefs": prefs,
-            "assignment": assignment, "meetings": meetings}
+            "assignment": assignment, "meetings": meetings, "skipped": sorted(skipped, key=str.lower)}
 
 
 def split_label(label):
@@ -345,6 +428,8 @@ def summary_line(r):
     for y in sorted(r["prefs"], key=year_sort_key):
         got, top = r["prefs"][y]
         s += f" | {year_label(y)} preference: {got}/{top}"
+    if r.get("skipped"):
+        s += f" | Skipped: {', '.join(r['skipped'])}"
     return s
 
 
@@ -447,7 +532,7 @@ def export_xlsx(results, path):
             cell.font = Font(name=font, size=10, bold=(i == 0))
             cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
             ws.merge_cells(start_row=row + i, start_column=1, end_row=row + i, end_column=last_col)
-            ws.row_dimensions[row + i].height = 15 if i < 2 else 45
+            ws.row_dimensions[row + i].height = 45 if i == 2 else 30 if i == 1 and r.get("skipped") else 15
 
     wb = Workbook()
     wb.remove(wb.active)

@@ -34,11 +34,14 @@ import tkinter as tk
 from collections import defaultdict
 from tkinter import filedialog, messagebox, ttk
 
+from curriculum import (
+    CURRICULUM, can_skip, is_skippable, prereq_text, required_by, skipped_lines,
+)
 from engine import (
-    DAY_ORDER, PARTS, Row, SAMPLE, SAMPLE_PRIORITY, SAMPLE_RANKINGS, build_components,
+    DAY_ORDER, NO_SECTION, PARTS, Row, SAMPLE, SAMPLE_PRIORITY, SAMPLE_RANKINGS, build_components,
     choice_note, comp_label, describe, export_xlsx, fmt, natural_key, overlap_minutes,
-    row_sort_key, search, split_label, summary_line, timetable_lines, to_minutes, year_label,
-    year_of, year_sort_key,
+    preset_order, row_sort_key, search, set_my_section, split_label, summary_line, timetable_lines,
+    to_minutes, with_skipped, year_label, year_of, year_sort_key,
 )
 
 # ----------------------------------------------------------------------------
@@ -180,6 +183,8 @@ class App(tk.Tk):
         self._comp_keys: dict[str, str] = {}
         self._subject_keys: dict[str, set[tuple[str, str]]] = {}
         self._redraw_job = None
+        self.skip_choices: dict[str, bool] = {}      # subject -> user's "may skip" tick
+        self._my_section = NO_SECTION
 
         self._build_menu()
         self._build_runbar()
@@ -188,6 +193,7 @@ class App(tk.Tk):
         self._build_schedule_tab()
         self._build_options_tab()
         self._build_results_tab()
+        self._build_curriculum_tab()
         self.load_sample()
 
     # ------------------------------------------------------------------ menu
@@ -217,6 +223,8 @@ class App(tk.Tk):
             "Section preference: for a year level with N ranked sections, a subject part in your #1 "
             "section earns N points, #2 earns N-1, … and unranked sections earn 0. Higher is better.\n\n"
             "Hard limits (max days / max conflict hours) remove schedules that break them entirely.\n\n"
+            "Skipping: if allowed, a ticked course (no prerequisite, or not needed later) can be left out when that "
+            "improves an item ranked above 'Fewest skipped courses'.\n\n"
             "Tip: 'Fewest days first' + 'Max conflict hours = 0' gives the most compact "
             "conflict-free schedule.")
 
@@ -542,8 +550,16 @@ class App(tk.Tk):
         self.excluded.clear()
         self.rankings.clear()
         self.priority = ["conflict", "days"]
+        self._reset_skip_options()
         self._pref_sig = None
         self.refresh_tree()
+
+    def _reset_skip_options(self):
+        self.skip_choices = {}
+        self._my_section = NO_SECTION
+        self.my_section_var.set(NO_SECTION)
+        self.allow_skip_var.set(False)
+        self.max_skip_var.set("1")
 
     def new_project(self):
         self.clear_all()
@@ -561,6 +577,7 @@ class App(tk.Tk):
         self.priority = list(SAMPLE_PRIORITY)
         self.max_days_var.set("No limit")
         self.max_conf_var.set("")
+        self._reset_skip_options()
         self._pref_sig = None
         self.refresh_tree()
         self.status.set("Sample data loaded. Press 'Find best schedules'.")
@@ -580,6 +597,8 @@ class App(tk.Tk):
             "excluded": sorted(list(k) for k in self.excluded),
             "max_days": self.max_days_var.get(), "max_conflict_hours": self.max_conf_var.get(),
             "keep": self.top_n_var.get(),
+            "my_section": self._my_section, "allow_skip": self.allow_skip_var.get(),
+            "max_skip": self.max_skip_var.get(), "skip_choices": self.skip_choices,
         }
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
@@ -604,6 +623,11 @@ class App(tk.Tk):
             self.max_days_var.set(data.get("max_days", "No limit"))
             self.max_conf_var.set(data.get("max_conflict_hours", ""))
             self.top_n_var.set(int(data.get("keep", 15)))
+            self._my_section = str(data.get("my_section", NO_SECTION))
+            self.my_section_var.set(self._my_section)
+            self.allow_skip_var.set(bool(data.get("allow_skip", False)))
+            self.max_skip_var.set(str(data.get("max_skip", "1")))
+            self.skip_choices = {str(s): bool(v) for s, v in data.get("skip_choices", {}).items()}
         except (OSError, ValueError, KeyError, TypeError) as ex:
             messagebox.showerror("Can't open project", f"That file couldn't be read:\n{ex}")
             return
@@ -625,7 +649,7 @@ class App(tk.Tk):
         pri.pack(fill="x")
         row = ttk.Frame(pri)
         row.pack(fill="x")
-        self.pri_list = tk.Listbox(row, height=5, width=31, exportselection=False, activestyle="none")
+        self.pri_list = tk.Listbox(row, height=6, width=31, exportselection=False, activestyle="none")
         self.pri_list.pack(side="left")
         ud = ttk.Frame(row)
         ud.pack(side="left", padx=6, anchor="n")
@@ -638,6 +662,8 @@ class App(tk.Tk):
                    command=lambda: self.preset("days")).pack(fill="x", pady=1)
         ttk.Button(pri, text="Section preferences first",
                    command=lambda: self.preset("prefs")).pack(fill="x", pady=1)
+        ttk.Button(pri, text="My section first",
+                   command=lambda: self.preset("mine")).pack(fill="x", pady=1)
         ttk.Label(pri, foreground="#555555", wraplength=300, justify="left",
                   text="A lower item only breaks ties between schedules that are equal on every "
                        "item above it.").pack(anchor="w", pady=(8, 0))
@@ -662,10 +688,11 @@ class App(tk.Tk):
         # -- middle column: subjects to include
         mid = ttk.LabelFrame(tab, text=" Subjects to schedule (click to tick / untick) ", padding=8)
         mid.grid(row=0, column=1, sticky="ns", padx=(0, 10))
-        cols = ("use", "subject", "part", "n")
+        cols = ("use", "subject", "part", "n", "skip")
         self.sub_tree = ttk.Treeview(mid, columns=cols, show="headings", height=16, selectmode="none")
-        for c, (text, w, anchor) in zip(cols, [("", 34, "center"), ("Subject", 140, "w"),
-                                               ("Type", 90, "w"), ("Sections", 74, "center")]):
+        for c, (text, w, anchor) in zip(cols, [("", 34, "center"), ("Subject", 130, "w"),
+                                               ("Type", 80, "w"), ("Sections", 64, "center"),
+                                               ("May skip", 78, "center")]):
             self.sub_tree.heading(c, text=text)
             self.sub_tree.column(c, width=w, anchor=anchor, stretch=False)
         self.sub_tree.pack(fill="y", expand=True)
@@ -678,6 +705,21 @@ class App(tk.Tk):
         # -- right column: section preferences per year level
         right = ttk.LabelFrame(tab, text=" Section preferences by year level ", padding=8)
         right.grid(row=0, column=2, sticky="nsew")
+        self.my_section_var = tk.StringVar(value=NO_SECTION)
+        self.allow_skip_var = tk.BooleanVar(value=False)
+        self.max_skip_var = tk.StringVar(value="1")
+        mine = ttk.Frame(right)
+        mine.pack(fill="x", pady=(0, 8))
+        ttk.Label(mine, text="My section").grid(row=0, column=0, sticky="w", pady=2)
+        self.cb_my_section = ttk.Combobox(mine, textvariable=self.my_section_var, state="readonly", width=10,
+                                          values=[NO_SECTION])
+        self.cb_my_section.grid(row=0, column=1, sticky="w", padx=8)
+        self.cb_my_section.bind("<<ComboboxSelected>>", self.on_my_section)
+        ttk.Checkbutton(mine, text="Allow skipping eligible courses", variable=self.allow_skip_var,
+                        command=self.on_allow_skip).grid(row=1, column=0, columnspan=2, sticky="w", pady=2)
+        ttk.Label(mine, text="Max courses to skip").grid(row=2, column=0, sticky="w", pady=2)
+        ttk.Combobox(mine, textvariable=self.max_skip_var, state="readonly", width=10,
+                     values=["1", "2", "3", "4", "5", "No limit"]).grid(row=2, column=1, sticky="w", padx=8)
         ttk.Label(right, foreground="#555555", wraplength=400, justify="left",
                   text="Rank the sections you'd rather be in; unranked sections mean 'no preference'. "
                        "Double-click a section to rank / un-rank it."
@@ -691,6 +733,8 @@ class App(tk.Tk):
             return "Fewest conflict hours"
         if c == "days":
             return "Fewest days at school"
+        if c == "skipped":
+            return "Fewest skipped courses"
         y = c[5:]
         return f"{year_label(y)} section preference" + ("" if self.rankings.get(y) else "   (nothing ranked)")
 
@@ -711,14 +755,36 @@ class App(tk.Tk):
             self.refresh_priority_list(select=j)
 
     def preset(self, name):
+        if name == "mine" and self._my_section == NO_SECTION:
+            messagebox.showinfo("My section", "Pick your section under 'My section' first.")
+            return
         prefs = [c for c in self.priority if c.startswith("pref:")]
-        self.priority = {"default": ["conflict", "days"] + prefs,
-                         "days": ["days", "conflict"] + prefs,
-                         "prefs": prefs + ["conflict", "days"]}[name]
+        my_year = None if self._my_section == NO_SECTION else year_of(self._my_section)
+        self.priority = preset_order(name, prefs, self.allow_skip_var.get(), my_year)
+        self.refresh_priority_list()
+
+    # --- my section / skipping
+    def on_my_section(self, _event=None):
+        new = self.my_section_var.get()
+        self.rankings = set_my_section(self.rankings, self._my_section, new)
+        self._my_section = new
+        self._pref_sig = None               # redraw the rank boxes
+        self.on_data_changed()
+        if new != NO_SECTION:
+            self.preset("mine")
+
+    def on_allow_skip(self):
+        if self.allow_skip_var.get():
+            self.priority = with_skipped(self.priority)
+            self.status.set("Skipping on. Priority order updated - check 'What matters most?'.")
+        else:
+            self.priority = [c for c in self.priority if c != "skipped"]
         self.refresh_priority_list()
 
     def _sync_priority(self, years):
         want = {f"pref:{y}" for y in years} | {"conflict", "days"}
+        if self.allow_skip_var.get():
+            want.add("skipped")
         keep = [c for c in self.priority if c in want]
         for c in ("conflict", "days"):
             if c not in keep:
@@ -727,6 +793,8 @@ class App(tk.Tk):
         for y in numeric + sorted(y for y in years if not y.isdigit()):
             if f"pref:{y}" not in keep:
                 keep.append(f"pref:{y}")
+        if self.allow_skip_var.get() and "skipped" not in keep:
+            keep = with_skipped(keep)
         self.priority = keep
         self.refresh_priority_list()
 
@@ -748,16 +816,26 @@ class App(tk.Tk):
             self._comp_keys[iid] = subject
             types = " + ".join(p for p in PARTS if p in parts_of[subject])
             self.sub_tree.insert("", "end", iid=iid, values=(
-                self._tick(subject), subject, types, len(sections_of[subject])))
+                self._tick(subject), subject, types, len(sections_of[subject]), self._skip_tick(subject)))
 
     def _tick(self, subject):
         return "☐" if self._subject_keys[subject] <= self.excluded else "☑"
+
+    def _skip_tick(self, subject):
+        if not can_skip(subject):
+            return "required"
+        return "☑" if is_skippable(subject, self.skip_choices) else "☐"
 
     def toggle_component(self, event):
         iid = self.sub_tree.identify_row(event.y)
         if not iid:
             return "break"
         subject = self._comp_keys[iid]
+        if self.sub_tree.identify_column(event.x) == "#5":       # the "May skip" column
+            if can_skip(subject):
+                self.skip_choices[subject] = not is_skippable(subject, self.skip_choices)
+                self.sub_tree.set(iid, "skip", self._skip_tick(subject))
+            return "break"
         keys = self._subject_keys[subject]
         if keys <= self.excluded:
             self.excluded -= keys
@@ -785,6 +863,11 @@ class App(tk.Tk):
             self.rankings[y] = [s for s in self.rankings[y] if s in by_year.get(y, [])]
             if not self.rankings[y]:
                 del self.rankings[y]
+        sections = sorted({s for group in by_year.values() for s in group}, key=natural_key)
+        self.cb_my_section["values"] = [NO_SECTION] + sections
+        if self._my_section not in sections:
+            self._my_section = NO_SECTION
+            self.my_section_var.set(NO_SECTION)
         self.refresh_components_panel()
         sig = tuple(sorted((y, tuple(s)) for y, s in by_year.items()))
         if sig != self._pref_sig:
@@ -810,6 +893,11 @@ class App(tk.Tk):
             self.rankings[year] = ranked
         else:
             self.rankings.pop(year, None)
+        # "My section" only stays selected while it is still ranked #1
+        if self._my_section != NO_SECTION and year_of(self._my_section) == year \
+                and ranked[:1] != [self._my_section]:
+            self._my_section = NO_SECTION
+            self.my_section_var.set(NO_SECTION)
         sel = self.pri_list.curselection()
         self.refresh_priority_list(select=sel[0] if sel else None)
 
@@ -870,6 +958,54 @@ class App(tk.Tk):
         self.detail.configure(yscrollcommand=dsb.set)
         self.detail.pack(side="left", fill="both", expand=True)
         dsb.pack(side="right", fill="y")
+
+    # ---------------------------------------------------------- curriculum tab
+    def _build_curriculum_tab(self):
+        tab = ttk.Frame(self.nb, padding=8)
+        self.nb.add(tab, text="  4 · Curriculum  ")
+        self.schedule_tab = self.nb.tabs()[0]
+        top = ttk.Frame(tab)
+        top.pack(fill="x", pady=(0, 6))
+        ttk.Label(top, text="Show:").pack(side="left")
+        self.cur_filter = tk.StringVar(value="All courses")
+        cb = ttk.Combobox(top, textvariable=self.cur_filter, state="readonly", width=18,
+                          values=["All courses", "No prerequisite", "With prerequisite"])
+        cb.pack(side="left", padx=6)
+        cb.bind("<<ComboboxSelected>>", lambda e: self.fill_curriculum())
+        ttk.Label(top, text="Double-click a course to put its title in the Schedules form.",
+                  foreground="#555555").pack(side="right")
+
+        body = ttk.Frame(tab)
+        body.pack(fill="both", expand=True)
+        cols = ("term", "code", "title", "prereq", "needed")
+        self.cur_tree = ttk.Treeview(body, columns=cols, show="headings", selectmode="browse")
+        for c, (text, w) in zip(cols, [("Year-Sem", 80), ("Course ID", 100), ("Course", 440),
+                                       ("Prerequisite", 170), ("Needed for", 200)]):
+            self.cur_tree.heading(c, text=text)
+            self.cur_tree.column(c, width=w, anchor="w", stretch=(c == "title"))
+        sb = ttk.Scrollbar(body, orient="vertical", command=self.cur_tree.yview)
+        self.cur_tree.configure(yscrollcommand=sb.set)
+        self.cur_tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.cur_tree.bind("<Double-1>", self.use_course)
+        self.fill_curriculum()
+
+    def fill_curriculum(self):
+        mode = self.cur_filter.get()
+        self.cur_tree.delete(*self.cur_tree.get_children())
+        for i, c in enumerate(CURRICULUM):
+            if (mode == "No prerequisite" and c.has_prereq) or (mode == "With prerequisite" and not c.has_prereq):
+                continue
+            self.cur_tree.insert("", "end", iid=str(i), values=(
+                f"{c.year}-{c.sem}", c.code, c.title, prereq_text(c),
+                ", ".join(x.code for x in required_by(c))))
+
+    def use_course(self, event):
+        iid = self.cur_tree.identify_row(event.y)
+        if iid:
+            self.clear_form()
+            self.f_subject.set(CURRICULUM[int(iid)].title)
+            self.nb.select(self.schedule_tab)
 
     def _schedule_redraw(self):
         if self._redraw_job:
@@ -955,6 +1091,7 @@ class App(tk.Tk):
         lines = [summary_line(r), "", "Sections chosen:"]
         for key, sec in r["assignment"]:
             lines.append(f"  {comp_label(key):<20} -> {sec}{choice_note(sec, rk)}")
+        lines += skipped_lines(r["skipped"])
         lines += ["", "Timetable:"] + timetable_lines(r["meetings"])
         self.res_title.set(f"Schedule #{r['rank']}")
         self.detail.configure(state="normal")
@@ -965,9 +1102,12 @@ class App(tk.Tk):
     def fill_results(self):
         years = sorted({y for r in self.results for y in r["prefs"]}, key=year_sort_key)
         cols = ["rank", "conflict", "days", "used"] + [f"pref{y}" for y in years]
+        any_skipped = any(r["skipped"] for r in self.results)
+        if any_skipped:
+            cols.append("skipped")
         self.res_tree.configure(columns=cols)
         heads = {"rank": ("#", 34), "conflict": ("Conflict hr", 94), "days": ("Days", 44),
-                 "used": ("Days used", 120)}
+                 "used": ("Days used", 120), "skipped": ("Skipped", 120)}
         for y in years:
             heads[f"pref{y}"] = ((f"Yr {y} pref" if y.isdigit() else "Other pref"), 78)
         for c in cols:
@@ -977,6 +1117,8 @@ class App(tk.Tk):
         for i, r in enumerate(self.results):
             vals = [r["rank"], f"{r['conflict']:.1f}", r["days"], " ".join(d[:2] if d != "Thu" else "Th" for d in r["days_used"])]
             vals += [f"{r['prefs'][y][0]}/{r['prefs'][y][1]}" if y in r["prefs"] else "-" for y in years]
+            if any_skipped:
+                vals.append(", ".join(r["skipped"]) or "-")
             self.res_tree.insert("", "end", iid=str(i), values=vals)
         if self.results:
             self.res_tree.selection_set("0")
@@ -1014,6 +1156,13 @@ class App(tk.Tk):
         rankings = {y: r for y, r in rankings.items() if r}
         priority = list(self.priority)
         subjects = sorted({k[0] for k in keys})
+        optional = ({s for s in subjects if is_skippable(s, self.skip_choices)}
+                    if self.allow_skip_var.get() else set())
+        max_skip = None if self.max_skip_var.get() == "No limit" else int(self.max_skip_var.get())
+        if self.allow_skip_var.get() and not optional:
+            messagebox.showinfo(
+                "Nothing can be skipped",
+                "None of your ticked subjects is marked 'May skip', so every one will be scheduled.")
         self.subject_colors = {s: PALETTE[i % len(PALETTE)] for i, s in enumerate(subjects)}
 
         total = 1
@@ -1027,7 +1176,8 @@ class App(tk.Tk):
         def work():
             try:
                 out["best"], out["nodes"], out["cancelled"] = search(
-                    comps, rankings, priority, top_n, max_conf, max_days, stop, state)
+                    comps, rankings, priority, top_n, max_conf, max_days, stop, state,
+                    keys=keys, optional=optional, max_skip=max_skip)
             except Exception as ex:  # report in the GUI instead of dying silently
                 out["error"] = f"{type(ex).__name__}: {ex}"
             finally:
@@ -1113,16 +1263,18 @@ class App(tk.Tk):
         if not path:
             return
         years = sorted({y for r in self.results for y in r["prefs"]}, key=year_sort_key)
-        comp_keys = [k for k, _ in self.results[0]["assignment"]]
+        # skipping means schedules can contain different subjects, so take the union
+        comp_keys = sorted({k for r in self.results for k, _ in r["assignment"]})
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             w.writerow(["rank", "conflict_hours", "days_at_school", "days_used"]
-                       + [f"{year_label(y)} preference" for y in years] + [comp_label(k) for k in comp_keys])
+                       + [f"{year_label(y)} preference" for y in years] + [comp_label(k) for k in comp_keys]
+                       + ["skipped"])
             for r in self.results:
                 sec = dict(r["assignment"])
                 w.writerow([r["rank"], f"{r['conflict']:.2f}", r["days"], " ".join(r["days_used"])]
                            + [f"{r['prefs'][y][0]}/{r['prefs'][y][1]}" if y in r["prefs"] else "" for y in years]
-                           + [sec[k] for k in comp_keys])
+                           + [sec.get(k, "SKIPPED") for k in comp_keys] + ["; ".join(r["skipped"])])
         self.status.set(f"Saved {len(self.results)} schedule(s) to {os.path.basename(path)}")
 
 

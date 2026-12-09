@@ -185,6 +185,30 @@ e.g. `Year 3 preference: 3/7`.
 Rankings only affect the year they belong to, and only if that year's preference line is in your priority list
 (it is added automatically). Rankings are forgotten for sections you later delete.
 
+#### My section and skipping courses
+
+- **My section** ranks your section first for its year level and applies the **My section first** preset:
+  conflicts, then your section, then other preferences, then days.
+- **Allow skipping eligible courses** lets the search leave a course out (Lec and Lab together)
+  when that improves something ranked above **Fewest skipped courses** in the priority list.
+  **Max courses to skip** caps how many (default 1).
+- **May skip**, beside each subject, controls which courses may be dropped. A course is eligible if it has no
+  prerequisite or no later course needs it; one that has a prerequisite and is needed later is always kept. Subject names that aren't recognised from the curriculum start unticked.
+
+Skipping only helps your section when a clash or a hard limit is what keeps you out of it, so keep
+**Fewest conflict hours** above your preference, or set **Max conflict hours** to `0`. A course is dropped only
+if it gains something: swapping one class in your section for another is not a gain.
+
+Some courses without a prerequisite are themselves needed later (for example `OrgMan` for `BusPro`).
+The results warn you when a schedule skips one.
+
+#### Curriculum
+
+The **4 · Curriculum** screen lists the BSIT Curriculum 2024 with each course's prerequisite and what it is
+needed for, and can be filtered to courses with or without a prerequisite. Double-click a course to put its
+title in the schedule form. In **Paste rows**, use the course ID (e.g. `GE E03`) for titles containing commas.
+The data lives in `src/curriculum.py`.
+
 ### Step 3 · Find and read your results
 
 Press **▶ Find best schedules**. A progress bar and status line show the number of combinations, elapsed time and percent done.

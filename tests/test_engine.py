@@ -20,6 +20,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+import curriculum  # noqa: E402
 import engine  # noqa: E402
 
 try:
@@ -789,6 +790,183 @@ class SampleDataTests(unittest.TestCase):
                     r["prefs"]["2"][1] - r["prefs"]["2"][0])
         costs = [cost(r) for r in results]
         self.assertEqual(costs, sorted(costs))
+
+
+# ----------------------------------------------------------------------------
+# Curriculum
+# ----------------------------------------------------------------------------
+class CurriculumTests(unittest.TestCase):
+    def test_counts(self):
+        courses = curriculum.CURRICULUM
+        self.assertEqual(len(courses), 54)
+        self.assertEqual(sum(not c.has_prereq for c in courses), 26)
+        self.assertEqual(sum(c.has_prereq for c in courses), 28)
+        self.assertEqual(sum(curriculum.can_skip(c.code) for c in courses), 45)
+
+    def test_every_name_points_to_exactly_one_course(self):
+        for course in curriculum.CURRICULUM:
+            for name in (course.code, course.title, *course.aliases):
+                with self.subTest(name=name):
+                    self.assertIs(curriculum.find_course(name), course)
+
+    def test_sample_subjects_are_recognised(self):
+        expected = {"DSA": "IT 104", "DS and A": "ITTPE1", "InfoMan": "IT 105", "Mbapp": "IT Elec2",
+                    "AdvNet": "NET102", "ArtApp": "GE C07", "QA": "ITFE4", "BPM": "BusPro"}
+        for subject, code in expected.items():
+            with self.subTest(subject=subject):
+                self.assertEqual(curriculum.find_course(subject).code, code)
+
+    def test_skippable_rules(self):
+        self.assertTrue(curriculum.is_skippable("ArtApp", {}))
+        self.assertFalse(curriculum.is_skippable("ArtApp", {"ArtApp": False}))
+        self.assertFalse(curriculum.is_skippable("DSA", {"DSA": True}))     # has one and is needed later
+        self.assertTrue(curriculum.is_skippable("Mbapp", {}))               # has one, not needed later
+        self.assertTrue(curriculum.is_skippable("OrgMan", {}))              # needed later, but has none
+        self.assertFalse(curriculum.is_skippable("Mystery", {}))
+        self.assertTrue(curriculum.is_skippable("Mystery", {"Mystery": True}))
+
+    def test_required_by(self):
+        orgman = curriculum.find_course("OrgMan")
+        self.assertEqual([c.code for c in curriculum.required_by(orgman)], ["BusPro"])
+
+
+# ----------------------------------------------------------------------------
+# Skipping optional subjects
+# ----------------------------------------------------------------------------
+def skip_rows():
+    """A is only in 1-A; B's and C's 1-A classes clash with A and with each other."""
+    return make_rows([
+        ("1-A", "Mon", "A", "LEC", "9:00AM", "11:00AM"),
+        ("1-A", "Mon", "B", "LEC", "9:00AM", "11:00AM"),
+        ("1-B", "Tue", "B", "LEC", "9:00AM", "11:00AM"),
+        ("1-A", "Mon", "C", "LEC", "10:00AM", "12:00PM"),
+        ("1-B", "Wed", "C", "LEC", "9:00AM", "11:00AM"),
+    ])
+
+
+class SkipSearchTests(unittest.TestCase):
+    RANKINGS = {"1": ["1-A"]}
+
+    def run_skip(self, priority, optional=("A",), **kwargs):
+        keys, comps = engine.build_components(skip_rows())
+        best, _, _ = engine.search(comps, self.RANKINGS, priority, 50, max_conflict_min=0,
+                                   keys=keys, optional=set(optional), **kwargs)
+        return [engine.describe(e, keys, comps, self.RANKINGS) for e in best]
+
+    def test_no_skip_when_it_would_gain_nothing(self):
+        # B and C overlap in 1-A, so dropping A cannot put both there: no gain, so A is kept
+        top = self.run_skip(["conflict", "pref:1", "skipped", "days"])[0]
+        self.assertEqual(top["skipped"], [])
+        self.assertEqual(top["prefs"]["1"], (1, 3))
+
+    def test_nothing_optional_means_nothing_skipped(self):
+        for r in self.run_skip(["conflict", "pref:1"], optional=()):
+            self.assertEqual(r["skipped"], [])
+
+    def test_max_skip_zero_disables_skipping(self):
+        for r in self.run_skip(["conflict", "pref:1"], max_skip=0):
+            self.assertEqual(r["skipped"], [])
+
+    def test_gain_of_two_justifies_one_skip(self):
+        rows = make_rows([
+            ("1-A", "Mon", "A", "LEC", "9:00AM", "12:00PM"),
+            ("1-A", "Mon", "B", "LEC", "9:00AM", "10:00AM"),
+            ("1-B", "Tue", "B", "LEC", "9:00AM", "10:00AM"),
+            ("1-A", "Mon", "C", "LEC", "10:00AM", "11:00AM"),
+            ("1-B", "Wed", "C", "LEC", "9:00AM", "10:00AM"),
+        ])
+        keys, comps = engine.build_components(rows)
+        best, _, _ = engine.search(comps, self.RANKINGS, ["conflict", "pref:1", "skipped", "days"], 5,
+                                   max_conflict_min=0, keys=keys, optional={"A"})
+        top = engine.describe(best[0], keys, comps, self.RANKINGS)
+        self.assertEqual(top["skipped"], ["A"])
+        self.assertEqual(top["prefs"]["1"], (2, 3))
+
+    def test_lec_and_lab_are_skipped_together(self):
+        rows = make_rows([
+            ("1-A", "Mon", "A", "LEC", "9:00AM", "10:00AM"),
+            ("1-A", "Tue", "A", "LAB", "9:00AM", "10:00AM"),
+            ("1-A", "Wed", "B", "LEC", "9:00AM", "10:00AM"),
+        ])
+        keys, comps = engine.build_components(rows)
+        best, _, _ = engine.search(comps, {}, ["days", "skipped"], 10, keys=keys, optional={"A"})
+        self.assertEqual(idxs(best), [(-1, -1, 0), (0, 0, 0)])
+
+    def test_empty_schedule_is_never_returned(self):
+        rows = make_rows([("1-A", "Mon", "A", "LEC", "9:00AM", "10:00AM")])
+        keys, comps = engine.build_components(rows)
+        best, _, _ = engine.search(comps, {}, ["days", "skipped"], 10, keys=keys, optional={"A"})
+        self.assertEqual(idxs(best), [(0,)])
+
+    def test_optional_without_keys_is_an_error(self):
+        _, comps = engine.build_components(skip_rows())
+        with self.assertRaises(ValueError):
+            engine.search(comps, {}, [], 5, optional={"A"})
+
+    def test_matches_brute_force(self):
+        criteria = ["conflict", "days", "pref:1", "pref:2", "skipped"]
+        for seed in range(100):
+            with self.subTest(seed=seed):
+                rng = random.Random(5000 + seed)
+                rows = random_rows(rng)
+                keys, comps = engine.build_components(rows)
+                subjects = sorted({k[0] for k in keys})
+                optional = set(rng.sample(subjects, rng.randint(1, len(subjects))))
+                max_skip = rng.choice([None, 1, 2])
+                rankings = {y: rng.sample([f"{y}-A", f"{y}-B"], rng.randint(0, 2)) for y in ("1", "2")}
+                priority = rng.sample(criteria, len(criteria))
+                limit = rng.choice([1, 3, 10_000])
+                max_conflict = rng.choice([None, 0, 60])
+
+                best, _, _ = engine.search(comps, rankings, priority, limit, max_conflict,
+                                           keys=keys, optional=optional, max_skip=max_skip)
+                active = {y for y, r in rankings.items() if r}
+                order = [c for c in priority if not c.startswith("pref:") or c[5:] in active]
+
+                found = []
+                ranges = [range(-1 if k[0] in optional else 0, len(c)) for k, c in zip(keys, comps)]
+                for choice in itertools.product(*ranges):
+                    skipped = {k[0] for k, a in zip(keys, choice) if a < 0}
+                    if any(a >= 0 and k[0] in skipped for k, a in zip(keys, choice)):
+                        continue                            # parts must be skipped together
+                    if max_skip is not None and len(skipped) > max_skip:
+                        continue
+                    if all(a < 0 for a in choice):
+                        continue
+                    meetings = [m for comp, a in zip(comps, choice) if a >= 0 for m in comp[a][1]]
+                    conflict = engine.internal_overlap(meetings)
+                    if max_conflict is not None and conflict > max_conflict:
+                        continue
+                    values = {"conflict": conflict, "days": len({m[0] for m in meetings}),
+                              "skipped": len(skipped)}
+                    points = engine.make_points(rankings)
+                    for y in active:
+                        lost = 0
+                        for comp, a in zip(comps, choice):
+                            opts = [points(s) if engine.year_of(s) == y else 0 for s, _ in comp]
+                            lost += max(opts) - (opts[a] if a >= 0 else 0)
+                        values[f"pref:{y}"] = lost
+                    found.append((tuple(values[c] for c in order), choice))
+                found.sort()
+                self.assertEqual(idxs(best), [choice for _, choice in found[:limit]])
+
+
+class PreferenceHelperTests(unittest.TestCase):
+    def test_set_my_section(self):
+        start = {"3": ["3-E"]}
+        picked = engine.set_my_section(start, engine.NO_SECTION, "3-D")
+        self.assertEqual(picked, {"3": ["3-D", "3-E"]})
+        self.assertEqual(engine.set_my_section(picked, "3-D", "2-B"), {"3": ["3-E"], "2": ["2-B"]})
+        self.assertEqual(engine.set_my_section(picked, "3-D", engine.NO_SECTION), {"3": ["3-E"]})
+        self.assertEqual(start, {"3": ["3-E"]})             # input is not modified
+
+    def test_with_skipped(self):
+        self.assertEqual(engine.with_skipped(["conflict", "days", "pref:3"]),
+                         ["conflict", "pref:3", "skipped", "days"])
+
+    def test_preset_mine(self):
+        self.assertEqual(engine.preset_order("mine", ["pref:3", "pref:2"], True, "2"),
+                         ["conflict", "pref:2", "pref:3", "skipped", "days"])
 
 
 if __name__ == "__main__":

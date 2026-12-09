@@ -44,11 +44,14 @@ try:
 except ImportError:
     raise SystemExit("This app needs customtkinter.  Install it with:  pip install customtkinter")
 
+from curriculum import (
+    CURRICULUM, can_skip, is_skippable, prereq_text, required_by, skipped_lines, subject_note,
+)
 from engine import (
-    DAY_ORDER, PARTS, Row, SAMPLE, SAMPLE_PRIORITY, SAMPLE_RANKINGS, build_components,
+    DAY_ORDER, NO_SECTION, PARTS, Row, SAMPLE, SAMPLE_PRIORITY, SAMPLE_RANKINGS, build_components,
     choice_note, comp_label, describe, export_xlsx, fmt, natural_key, overlap_minutes,
-    row_sort_key, search, split_label, summary_line, timetable_lines, to_minutes, year_label,
-    year_of, year_sort_key,
+    preset_order, row_sort_key, search, set_my_section, split_label, summary_line, timetable_lines,
+    to_minutes, with_skipped, year_label, year_of, year_sort_key,
 )
 
 # ----------------------------------------------------------------------------
@@ -321,6 +324,8 @@ class App(ctk.CTk):
         self.search_out: dict = {}
         self._pref_sig = None
         self._comp_vars: dict[str, tk.BooleanVar] = {}
+        self.skip_choices: dict[str, bool] = {}      # subject -> user's "may skip" tick
+        self._my_section = NO_SECTION
         self._subject_parts: dict[str, set[tuple[str, str]]] = defaultdict(set)
         self._section_values: list[str] = []
         self._filter_values = ["All sections"]
@@ -340,7 +345,7 @@ class App(ctk.CTk):
         host.grid_columnconfigure(0, weight=1)
         host.grid_rowconfigure(0, weight=1)
         self.pages = {}
-        for key in ("schedules", "options", "results"):
+        for key in ("schedules", "options", "results", "curriculum"):
             p = ctk.CTkFrame(host, fg_color="transparent")
             p.grid(row=0, column=0, sticky="nsew")
             self.pages[key] = p
@@ -349,6 +354,7 @@ class App(ctk.CTk):
         self._build_schedule_page()
         self._build_options_page()
         self._build_results_page()
+        self._build_curriculum_page()
         self.load_sample()
         self.show_page("schedules")
 
@@ -403,7 +409,7 @@ class App(ctk.CTk):
 
         self.nav_btns = {}
         for r, (key, text) in enumerate([("schedules", "1   Schedules"), ("options", "2   Options"),
-                                         ("results", "3   Results")], start=1):
+                                         ("results", "3   Results"), ("curriculum", "4   Curriculum")], start=1):
             b = ctk.CTkButton(sb, text=text, anchor="w", height=42, corner_radius=10, font=F(14, "bold"),
                               fg_color="transparent", hover_color=SECONDARY, text_color=TEXT,
                               command=lambda k=key: self.show_page(k))
@@ -439,6 +445,8 @@ class App(ctk.CTk):
                  "Section preference: for a year level with N ranked sections, a subject part in your #1 "
                  "section earns N points, #2 earns N-1, … and unranked sections earn 0. Higher is better.\n\n"
                  "Hard limits (max days / max conflict hours) remove schedules that break them entirely.\n\n"
+                 "Skipping: if allowed, a ticked course (no prerequisite, or not needed later) can be left out when that "
+                 "improves an item ranked above 'Fewest skipped courses'.\n\n"
                  "Tip: 'Fewest days first' + 'Max conflict hours = 0' gives the most compact "
                  "conflict-free schedule.")
 
@@ -781,8 +789,16 @@ class App(ctk.CTk):
         self.excluded.clear()
         self.rankings.clear()
         self.priority = ["conflict", "days"]
+        self._reset_skip_options()
         self._pref_sig = None
         self.refresh_tree()
+
+    def _reset_skip_options(self):
+        self.skip_choices = {}
+        self._my_section = NO_SECTION
+        self.my_section_var.set(NO_SECTION)
+        self.allow_skip_var.set(False)
+        self.max_skip_var.set("1")
 
     def new_project(self):
         self.clear_all()
@@ -800,6 +816,7 @@ class App(ctk.CTk):
         self.priority = list(SAMPLE_PRIORITY)
         self.max_days_var.set("No limit")
         self.max_conf_var.set("")
+        self._reset_skip_options()
         self._pref_sig = None
         self.refresh_tree()
         self.status.set("Sample data loaded. Press 'Find best schedules'.")
@@ -819,6 +836,8 @@ class App(ctk.CTk):
             "excluded": sorted(list(k) for k in self.excluded),
             "max_days": self.max_days_var.get(), "max_conflict_hours": self.max_conf_var.get(),
             "keep": self._top_n() or 15,
+            "my_section": self._my_section, "allow_skip": self.allow_skip_var.get(),
+            "max_skip": self.max_skip_var.get(), "skip_choices": self.skip_choices,
         }
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
@@ -843,6 +862,11 @@ class App(ctk.CTk):
             self.max_days_var.set(data.get("max_days", "No limit"))
             self.max_conf_var.set(data.get("max_conflict_hours", ""))
             self.top_n_var.set(str(int(data.get("keep", 15))))
+            self._my_section = str(data.get("my_section", NO_SECTION))
+            self.my_section_var.set(self._my_section)
+            self.allow_skip_var.set(bool(data.get("allow_skip", False)))
+            self.max_skip_var.set(str(data.get("max_skip", "1")))
+            self.skip_choices = {str(s): bool(v) for s, v in data.get("skip_choices", {}).items()}
         except (OSError, ValueError, KeyError, TypeError) as ex:
             self.msg("Can't open project", f"That file couldn't be read:\n{ex}", "error")
             return
@@ -881,7 +905,8 @@ class App(ctk.CTk):
         self.pri_box.pack(fill="x", padx=4)
         label(pscroll, "Quick presets", 12, "bold", muted=True).pack(fill="x", padx=8, pady=(12, 4))
         for text, name in [("Conflicts → days → preferences", "default"),
-                           ("Fewest days first", "days"), ("Preferences first", "prefs")]:
+                           ("Fewest days first", "days"), ("Preferences first", "prefs"),
+                           ("My section first", "mine")]:
             button(pscroll, text, lambda n=name: self.preset(n), "ghost", anchor="w").pack(
                 fill="x", padx=8, pady=2)
 
@@ -907,7 +932,8 @@ class App(ctk.CTk):
         mid = card(self.opane)
         self.opane.add(mid, minsize=230, width=290, stretch="never")
         label(mid, "Subjects to schedule", 16, "bold").pack(fill="x", padx=16, pady=(14, 0))
-        label(mid, "Untick what you are not taking.", 12, muted=True).pack(fill="x", padx=16, pady=(0, 6))
+        label(mid, "Untick what you are not taking. 'May skip' lets the search drop it.", 12, muted=True,
+              wraplength=250, justify="left").pack(fill="x", padx=16, pady=(0, 6))
         self.sub_scroll = ctk.CTkScrollableFrame(mid, fg_color="transparent", width=250)
         self.sub_scroll.pack(fill="both", expand=True, padx=6)
         b = ctk.CTkFrame(mid, fg_color="transparent")
@@ -919,6 +945,22 @@ class App(ctk.CTk):
         # -- right column: section preferences per year level
         right = card(self.opane)
         self.opane.add(right, minsize=320, stretch="always")
+        self.my_section_var = tk.StringVar(value=NO_SECTION)
+        self.allow_skip_var = tk.BooleanVar(value=False)
+        self.max_skip_var = tk.StringVar(value="1")
+        mine = ctk.CTkFrame(right, corner_radius=12, fg_color=CARD_ALT)
+        mine.pack(fill="x", padx=12, pady=(12, 0))
+        label(mine, "My section", 13, "bold").grid(row=0, column=0, sticky="w", padx=12, pady=(10, 4))
+        self.cb_my_section = optionmenu(mine, self.my_section_var, [NO_SECTION], 130,
+                                        command=self.on_my_section)
+        self.cb_my_section.grid(row=0, column=1, sticky="w", padx=8, pady=(10, 4))
+        ctk.CTkCheckBox(mine, text="Allow skipping eligible courses", variable=self.allow_skip_var,
+                        command=self.on_allow_skip, font=F(13), text_color=TEXT, fg_color=ACCENT,
+                        hover_color=ACCENT_HOVER, checkbox_width=20, checkbox_height=20, corner_radius=6
+                        ).grid(row=1, column=0, columnspan=2, sticky="w", padx=12, pady=4)
+        label(mine, "Max courses to skip", 13).grid(row=2, column=0, sticky="w", padx=12, pady=(4, 10))
+        optionmenu(mine, self.max_skip_var, ["1", "2", "3", "4", "5", "No limit"], 130).grid(
+            row=2, column=1, sticky="w", padx=8, pady=(4, 10))
         label(right, "Section preferences by year level", 16, "bold").pack(fill="x", padx=16, pady=(14, 0))
         label(right, "Unranked sections mean 'no preference'.", 12, muted=True).pack(
             fill="x", padx=16, pady=(0, 6))
@@ -931,6 +973,8 @@ class App(ctk.CTk):
             return "Fewest conflict hours"
         if c == "days":
             return "Fewest days at school"
+        if c == "skipped":
+            return "Fewest skipped courses"
         y = c[5:]
         return f"{year_label(y)} preference" + ("" if self.rankings.get(y) else "  (none ranked)")
 
@@ -956,14 +1000,36 @@ class App(ctk.CTk):
             self.after(10, self.refresh_priority_list)
 
     def preset(self, name):
+        if name == "mine" and self._my_section == NO_SECTION:
+            self.msg("My section", "Pick your section under 'My section' first.")
+            return
         prefs = [c for c in self.priority if c.startswith("pref:")]
-        self.priority = {"default": ["conflict", "days"] + prefs,
-                         "days": ["days", "conflict"] + prefs,
-                         "prefs": prefs + ["conflict", "days"]}[name]
+        my_year = None if self._my_section == NO_SECTION else year_of(self._my_section)
+        self.priority = preset_order(name, prefs, self.allow_skip_var.get(), my_year)
         self.after(10, self.refresh_priority_list)
+
+    # --- my section / skipping
+    def on_my_section(self, _value=None):
+        new = self.my_section_var.get()
+        self.rankings = set_my_section(self.rankings, self._my_section, new)
+        self._my_section = new
+        self._pref_sig = None               # redraw the rank boxes
+        self.on_data_changed()
+        if new != NO_SECTION:
+            self.preset("mine")
+
+    def on_allow_skip(self):
+        if self.allow_skip_var.get():
+            self.priority = with_skipped(self.priority)
+            self.status.set("Skipping on. Priority order updated - check 'What matters most?'.")
+        else:
+            self.priority = [c for c in self.priority if c != "skipped"]
+        self.refresh_priority_list()
 
     def _sync_priority(self, years):
         want = {f"pref:{y}" for y in years} | {"conflict", "days"}
+        if self.allow_skip_var.get():
+            want.add("skipped")
         keep = [c for c in self.priority if c in want]
         for c in ("conflict", "days"):
             if c not in keep:
@@ -972,6 +1038,8 @@ class App(ctk.CTk):
         for y in numeric + sorted(y for y in years if not y.isdigit()):
             if f"pref:{y}" not in keep:
                 keep.append(f"pref:{y}")
+        if self.allow_skip_var.get() and "skipped" not in keep:
+            keep = with_skipped(keep)
         self.priority = keep
         self.refresh_priority_list()
 
@@ -1000,6 +1068,17 @@ class App(ctk.CTk):
                             command=lambda s=subject: self._toggle_component(s)).pack(side="left")
             label(row, f"{len(sections_of[subject])} sec", 11, muted=True).pack(side="right", padx=(8, 4))
 
+            sub = ctk.CTkFrame(self.sub_scroll, fg_color="transparent")
+            sub.pack(fill="x", padx=(28, 0), pady=(0, 6))
+            label(sub, subject_note(subject), 11, muted=True, wraplength=220, justify="left").pack(anchor="w")
+            if can_skip(subject):
+                skip_var = tk.BooleanVar(value=is_skippable(subject, self.skip_choices))
+                ctk.CTkCheckBox(sub, text="May skip", variable=skip_var, font=F(11), text_color=MUTED,
+                                checkbox_width=16, checkbox_height=16, corner_radius=4,
+                                fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                                command=lambda s=subject, v=skip_var: self.skip_choices.__setitem__(s, v.get())
+                                ).pack(anchor="w")
+
     def _toggle_component(self, subject):
         keys = self._subject_parts[subject]
         if self._comp_vars[subject].get():
@@ -1026,6 +1105,11 @@ class App(ctk.CTk):
             self.rankings[y] = [s for s in self.rankings[y] if s in by_year.get(y, [])]
             if not self.rankings[y]:
                 del self.rankings[y]
+        sections = sorted({s for group in by_year.values() for s in group}, key=natural_key)
+        self.cb_my_section.configure(values=[NO_SECTION] + sections)
+        if self._my_section not in sections:
+            self._my_section = NO_SECTION
+            self.my_section_var.set(NO_SECTION)
         self.refresh_components_panel()
         sig = tuple(sorted((y, tuple(s)) for y, s in by_year.items()))
         if sig != self._pref_sig:
@@ -1050,6 +1134,11 @@ class App(ctk.CTk):
             self.rankings[year] = ranked
         else:
             self.rankings.pop(year, None)
+        # "My section" only stays selected while it is still ranked #1
+        if self._my_section != NO_SECTION and year_of(self._my_section) == year \
+                and ranked[:1] != [self._my_section]:
+            self._my_section = NO_SECTION
+            self.my_section_var.set(NO_SECTION)
         self.refresh_priority_list()
 
     # ------------------------------------------------------------ results page
@@ -1110,6 +1199,50 @@ class App(ctk.CTk):
                                      font=ctk.CTkFont(family=self.mono, size=12), state="disabled")
         self.vpane.add(cvcard, minsize=180, stretch="always")
         self.vpane.add(self.detail, minsize=90, height=190, stretch="never")
+
+    # --------------------------------------------------------- curriculum page
+    def _build_curriculum_page(self):
+        page = self.pages["curriculum"]
+        page.grid_columnconfigure(0, weight=1)
+        page.grid_rowconfigure(2, weight=1)
+        page_header(page, "BSIT Curriculum 2024",
+                    "Double-click a course to put its title in the Schedules form."
+                    ).grid(row=0, column=0, sticky="w", pady=(0, 14))
+        self.cur_filter = tk.StringVar(value="All courses")
+        optionmenu(page, self.cur_filter, ["All courses", "No prerequisite", "With prerequisite"], 180,
+                   command=lambda _v: self.fill_curriculum()).grid(row=1, column=0, sticky="w", pady=(0, 8))
+
+        box = card(page)
+        box.grid(row=2, column=0, sticky="nsew")
+        cols = ("term", "code", "title", "prereq", "needed")
+        self.cur_tree = ttk.Treeview(box, columns=cols, show="headings", selectmode="browse")
+        for c, (text, w) in zip(cols, [("Year-Sem", 80), ("Course ID", 100), ("Course", 380),
+                                       ("Prerequisite", 160), ("Needed for", 180)]):
+            self.cur_tree.heading(c, text=text)
+            self.cur_tree.column(c, width=w, anchor="w", stretch=(c == "title"))
+        sb = ctk.CTkScrollbar(box, command=self.cur_tree.yview)
+        self.cur_tree.configure(yscrollcommand=sb.set)
+        self.cur_tree.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=10)
+        sb.pack(side="right", fill="y", padx=(4, 6), pady=10)
+        self.cur_tree.bind("<Double-1>", self.use_course)
+        self.fill_curriculum()
+
+    def fill_curriculum(self):
+        mode = self.cur_filter.get()
+        self.cur_tree.delete(*self.cur_tree.get_children())
+        for i, c in enumerate(CURRICULUM):
+            if (mode == "No prerequisite" and c.has_prereq) or (mode == "With prerequisite" and not c.has_prereq):
+                continue
+            self.cur_tree.insert("", "end", iid=str(i), values=(
+                f"{c.year}-{c.sem}", c.code, c.title, prereq_text(c),
+                ", ".join(x.code for x in required_by(c))))
+
+    def use_course(self, event):
+        iid = self.cur_tree.identify_row(event.y)
+        if iid:
+            self.clear_form()
+            self.f_subject.set(CURRICULUM[int(iid)].title)
+            self.show_page("schedules")
 
     def _pane_bg(self):
         return BG[1] if ctk.get_appearance_mode() == "Dark" else BG[0]
@@ -1209,6 +1342,7 @@ class App(ctk.CTk):
         lines = [summary_line(r), "", "Sections chosen:"]
         for key, sec in r["assignment"]:
             lines.append(f"  {comp_label(key):<20} -> {sec}{choice_note(sec, rk)}")
+        lines += skipped_lines(r["skipped"])
         lines += ["", "Timetable:"] + timetable_lines(r["meetings"])
         self.res_title.set(f"Schedule #{r['rank']}")
         self.detail.configure(state="normal")
@@ -1219,9 +1353,12 @@ class App(ctk.CTk):
     def fill_results(self):
         years = sorted({y for r in self.results for y in r["prefs"]}, key=year_sort_key)
         cols = ["rank", "conflict", "days", "used"] + [f"pref{y}" for y in years]
+        any_skipped = any(r["skipped"] for r in self.results)
+        if any_skipped:
+            cols.append("skipped")
         self.res_tree.configure(columns=cols)
         heads = {"rank": ("#", 34), "conflict": ("Conflict hr", 94), "days": ("Days", 44),
-                 "used": ("Days used", 120)}
+                 "used": ("Days used", 120), "skipped": ("Skipped", 120)}
         for y in years:
             heads[f"pref{y}"] = ((f"Yr {y} pref" if y.isdigit() else "Other pref"), 78)
         for c in cols:
@@ -1232,6 +1369,8 @@ class App(ctk.CTk):
             vals = [r["rank"], f"{r['conflict']:.1f}", r["days"],
                     " ".join(d[:2] if d != "Thu" else "Th" for d in r["days_used"])]
             vals += [f"{r['prefs'][y][0]}/{r['prefs'][y][1]}" if y in r["prefs"] else "-" for y in years]
+            if any_skipped:
+                vals.append(", ".join(r["skipped"]) or "-")
             self.res_tree.insert("", "end", iid=str(i), values=vals)
         if self.results:
             self.res_tree.selection_set("0")
@@ -1275,6 +1414,12 @@ class App(ctk.CTk):
         rankings = {y: r for y, r in rankings.items() if r}
         priority = list(self.priority)
         subjects = sorted({k[0] for k in keys})
+        optional = ({s for s in subjects if is_skippable(s, self.skip_choices)}
+                    if self.allow_skip_var.get() else set())
+        max_skip = None if self.max_skip_var.get() == "No limit" else int(self.max_skip_var.get())
+        if self.allow_skip_var.get() and not optional:
+            self.msg("Nothing can be skipped",
+                     "None of your ticked subjects is marked 'May skip', so every one will be scheduled.")
         self.subject_colors = {s: PALETTE[i % len(PALETTE)] for i, s in enumerate(subjects)}
 
         total = 1
@@ -1288,7 +1433,8 @@ class App(ctk.CTk):
         def work():
             try:
                 out["best"], out["nodes"], out["cancelled"] = search(
-                    comps, rankings, priority, top_n, max_conf, max_days, stop, state)
+                    comps, rankings, priority, top_n, max_conf, max_days, stop, state,
+                    keys=keys, optional=optional, max_skip=max_skip)
             except Exception as ex:  # report in the GUI instead of dying silently
                 out["error"] = f"{type(ex).__name__}: {ex}"
             finally:
@@ -1375,16 +1521,18 @@ class App(ctk.CTk):
         if not path:
             return
         years = sorted({y for r in self.results for y in r["prefs"]}, key=year_sort_key)
-        comp_keys = [k for k, _ in self.results[0]["assignment"]]
+        # skipping means schedules can contain different subjects, so take the union
+        comp_keys = sorted({k for r in self.results for k, _ in r["assignment"]})
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             w.writerow(["rank", "conflict_hours", "days_at_school", "days_used"]
-                       + [f"{year_label(y)} preference" for y in years] + [comp_label(k) for k in comp_keys])
+                       + [f"{year_label(y)} preference" for y in years] + [comp_label(k) for k in comp_keys]
+                       + ["skipped"])
             for r in self.results:
                 sec = dict(r["assignment"])
                 w.writerow([r["rank"], f"{r['conflict']:.2f}", r["days"], " ".join(r["days_used"])]
                            + [f"{r['prefs'][y][0]}/{r['prefs'][y][1]}" if y in r["prefs"] else "" for y in years]
-                           + [sec[k] for k in comp_keys])
+                           + [sec.get(k, "SKIPPED") for k in comp_keys] + ["; ".join(r["skipped"])])
         self.status.set(f"Saved {len(self.results)} schedule(s) to {os.path.basename(path)}")
 
 
