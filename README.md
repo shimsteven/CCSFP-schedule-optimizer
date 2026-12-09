@@ -103,17 +103,8 @@ Mon, AdvNet, LAB, 6:00PM, 9:00PM
 
 If any line has a problem, nothing is added and the app lists the lines to fix. Exact duplicates are skipped.
 
-**C. Import CSV.** Click **Import CSV…** and choose a file with a header row and these columns
-(any order, case doesn't matter; `part` is accepted instead of `type`):
-
-```
-section,day,subject,type,start,end
-3-D,Mon,DS and A,LEC,3:30PM,5:30PM
-3-D,Mon,AdvNet,LAB,6:00PM,9:00PM
-```
-
-Unreadable rows are skipped, and the app tells you which file lines they were. **Export CSV…** writes your
-current meetings in this same format, so you can edit them in a spreadsheet and import them back.
+**C. Import CSV.** Click **Import CSV…** and choose your file. See the [CSV file format](#csv-file-format)
+guide below for how to make one.
 
 **D. Load sample data** replaces everything with the built-in example (it asks first if you already have data).
 
@@ -129,6 +120,70 @@ current meetings in this same format, so you can edit them in a spreadsheet and 
 - Meetings may be entered in any order; the table sorts them for you.
 - **Enter every section that offers a subject you might take**, from every year level you could pull classes from. The app can only choose among sections you've entered.
 - Keep subject names identical across sections. `DSA` and `D.S.A.` are treated as two different subjects.
+
+#### CSV file format
+
+The first line is the header. Every line after it is **one weekly meeting of one section**.
+
+```csv
+section,day,subject,type,start,end
+3-D,Mon,DS and A,LEC,3:30PM,5:30PM
+3-D,Fri,DS and A,LAB,11:30AM,2:30PM
+3-D,Wed,ArtApp,ALL,3:00PM,4:30PM
+3-D,Fri,ArtApp,ALL,3:30PM,5:00PM
+3-E,Thu,DS and A,LEC,3:30PM,5:30PM
+3-E,Mon,ArtApp,ALL,2:30PM,5:30PM
+```
+
+| Column | What to put | Notes |
+|---|---|---|
+| `section` | The section name, e.g. `3-D` | Start it with the year level number. `3-D` counts as Year 3, but `BSIT-3D` goes under "Other sections". |
+| `day` | `Mon`, `Tue`, `Wed`, `Thu`, `Fri` or `Sat` | Full names (`Monday`) work, in any capitals. `M`, `Th` and Sunday don't. |
+| `subject` | The subject name or course ID | Spell it exactly the same in every row, including capitals. No `[` or `]`. |
+| `type` | `LEC`, `LAB` or `ALL` | `ALL` is for a subject with no separate Lec and Lab. `Lecture` and `Laboratory` don't work. The column may be named `part` instead. |
+| `start` | Start time, e.g. `3:30PM` | See **Times** below. |
+| `end` | End time, e.g. `5:30PM` | Must be later than `start` on the same day. |
+
+**Rows**
+- A subject that meets twice a week needs **two rows**, one for each meeting.
+- Lec and Lab are **separate rows**.
+- Columns can be in any order, header capitals don't matter, and extra columns (such as `room`) are ignored.
+
+**Times**
+- `3:30PM`, `3:30 pm`, `3PM`, `15:30` and `1530` all work.
+- Without AM or PM a time is read as 24-hour, so `3:30` means 3:30 **in the morning**.
+- Noon is `12:00PM`. Don't include seconds (`3:30:00PM` is rejected).
+
+**Commas in a name.** Put the value in double quotes. Spreadsheets do this for you when saving.
+
+```csv
+section,day,subject,type,start,end
+1-A,Mon,"Fernandino History, Culture, and Values",ALL,9:00AM,10:30AM
+```
+
+**Subject names and the curriculum.** To have a subject recognised (for the **May skip** setting), use its
+course ID (`IT 104`), its full title (`Data Structures and Algorithm`) or a short name listed in
+`src/curriculum.py` (`DSA`). Capitals, spaces and punctuation don't matter for recognition, but still keep one
+spelling throughout your file.
+
+**Making the file in Excel or Google Sheets**
+1. Type the six headers in row 1, starting at cell A1. Don't put a title above them.
+2. Add one meeting per row.
+3. Format the time columns as plain text so they aren't changed. Do the same for section names that look like
+   dates, such as `3-1`.
+4. In Excel, choose **File → Save As → CSV UTF-8 (Comma delimited)**. In Google Sheets, choose
+   **File → Download → Comma-separated values (.csv)**.
+
+The separator must be a comma. If your computer saves CSVs with semicolons, replace them with commas first.
+
+**Importing**
+- Importing **adds** to the meetings already in the app. The app opens with sample data loaded, so press
+  **Clear all** first if you only want your own.
+- Exact duplicates are ignored. Unreadable rows are skipped, and the app lists their line numbers (the header
+  is line 1).
+- To get a file you can edit as a template, use **Export CSV…** on the **Schedules** screen. The CSV exported
+  from **Results** is a comparison table and can't be imported.
+- A CSV holds only class meetings. To keep your rankings and options too, save a project.
 
 ### Step 2 · Set your options
 
