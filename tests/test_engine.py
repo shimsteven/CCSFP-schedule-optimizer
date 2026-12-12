@@ -432,6 +432,36 @@ def wide_rows(subjects=8, sections=("1-A", "1-B", "1-C", "1-D")):
     return make_rows(spec)
 
 
+class SearchBySubjectTests(unittest.TestCase):
+    def setUp(self):
+        self.keys, self.comps = engine.build_components(rows_from_sample())
+        self.optional = sorted({k[0] for k in self.keys}, key=str.lower)[:3]
+
+    def run_it(self, limit=4, **kwargs):
+        tabs, _, cancelled = engine.search_by_subject(
+            self.comps, engine.SAMPLE_RANKINGS, engine.SAMPLE_PRIORITY, limit,
+            keys=self.keys, optional=self.optional, **kwargs)
+        self.assertFalse(cancelled)
+        return dict(tabs)
+
+    def skipped(self, idx):
+        return {self.keys[k][0] for k, a in enumerate(idx) if a < 0}
+
+    def test_one_tab_per_subject_plus_baseline(self):
+        self.assertEqual(list(self.run_it()), ["No skip", *self.optional])
+
+    def test_each_tab_holds_up_to_limit_schedules_that_skip_its_subject(self):
+        for name, best in self.run_it(max_skip=2).items():
+            self.assertLessEqual(len(best), 4)
+            for _, idx in best:
+                got = self.skipped(idx)
+                if name == "No skip":
+                    self.assertFalse(got)
+                else:
+                    self.assertIn(name, got)
+                    self.assertLessEqual(len(got), 2)
+
+
 class SearchStateAndCancelTests(unittest.TestCase):
     def test_state_reports_nodes_and_full_progress_when_finished(self):
         state = {"nodes": 0, "progress": 0.0}

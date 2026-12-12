@@ -372,6 +372,51 @@ def search(comps, rankings, priority, limit, max_conflict_min=None, max_days=Non
     return best, nodes, cancelled
 
 
+def search_by_subject(comps, rankings, priority, limit, max_conflict_min=None, max_days=None,
+                      stop=None, state=None, keys=(), optional=(), max_skip=None):
+    """
+    -> (tabs, nodes, cancelled).  tabs = [(name, best)]: first "No skip", then one per
+    optional subject, holding the best `limit` schedules that leave that subject out
+    (others may be skipped too, up to max_skip in total).  `best` has the same shape as
+    search()'s.  Tabs with no schedule inside the hard limits are left out.
+    """
+    subjects = sorted({k[0] for k in keys if k[0] in optional}, key=str.lower)
+    if max_skip is not None and max_skip < 1:
+        subjects = []
+    wanted = [None, *subjects]                  # None = skip nothing
+
+    tabs, nodes, cancelled = [], 0, False
+    for n, subject in enumerate(wanted):
+        if stop is not None and stop.is_set():
+            cancelled = True
+            break
+        kept = [i for i, k in enumerate(keys) if k[0] != subject]
+        if not kept:                            # "take nothing" is not a schedule
+            continue
+        others, more = (), None
+        if subject is not None:                 # this one is out; others may join it
+            others = set(optional) - {subject}
+            more = None if max_skip is None else max_skip - 1
+        best, run_nodes, cancelled = search(
+            [comps[i] for i in kept], rankings, priority, limit, max_conflict_min, max_days, stop,
+            keys=[keys[i] for i in kept], optional=others, max_skip=more)
+        nodes += run_nodes
+
+        full = []
+        for score, part in best:                # back to indices over ALL components
+            idx = [-1] * len(keys)
+            for i, a in zip(kept, part):
+                idx[i] = a
+            full.append((score, tuple(idx)))
+        if full:
+            tabs.append((subject or "No skip", full))
+        if state is not None:
+            state["nodes"], state["progress"] = nodes, (n + 1) / len(wanted)
+        if cancelled:
+            break
+    return tabs, nodes, cancelled
+
+
 def describe(entry, keys, comps, rankings):
     points = make_points(rankings)
     assignment, meetings, skipped = [], [], set()

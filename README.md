@@ -247,6 +247,9 @@ Rankings only affect the year they belong to, and only if that year's preference
 - **Allow skipping eligible courses** lets the search leave a course out (Lec and Lab together)
   when that improves something ranked above **Fewest skipped courses** in the priority list.
   **Max courses to skip** caps how many (default 1).
+- **Tabs per skipped subject** splits the results into a **No skip** tab and one tab per skippable
+  subject. Each tab keeps its own **Schedules to keep** best schedules that skip that subject (others may be
+  skipped too, up to **Max courses to skip**). Exports cover the open tab.
 - **May skip**, beside each subject, controls which courses may be dropped. A course is eligible if it has no
   prerequisite or no later course needs it; one that has a prerequisite and is needed later is always kept. Subject names that aren't recognised from the curriculum start unticked.
 

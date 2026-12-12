@@ -50,7 +50,7 @@ from curriculum import (
 from engine import (
     DAY_ORDER, NO_SECTION, PARTS, Row, SAMPLE, SAMPLE_PRIORITY, SAMPLE_RANKINGS, build_components,
     choice_note, comp_label, describe, export_xlsx, fmt, natural_key, overlap_minutes,
-    preset_order, row_sort_key, search, set_my_section, split_label, summary_line, timetable_lines,
+    preset_order, row_sort_key, search, search_by_subject, set_my_section, split_label, summary_line, timetable_lines,
     to_minutes, with_skipped, year_label, year_of, year_sort_key,
 )
 
@@ -314,7 +314,8 @@ class App(ctk.CTk):
         self.excluded: set[tuple[str, str]] = set()
         self.rankings: dict[str, list[str]] = {}
         self.priority: list[str] = ["conflict", "days"]
-        self.results: list[dict] = []
+        self.results: list[dict] = []      # the open tab
+        self.tabs: dict[str, list[dict]] = {}
         self.res_rankings: dict[str, list[str]] = {}
         self.current: dict | None = None
         self.subject_colors: dict[str, str] = {}
@@ -799,6 +800,7 @@ class App(ctk.CTk):
         self.my_section_var.set(NO_SECTION)
         self.allow_skip_var.set(False)
         self.max_skip_var.set("1")
+        self.variations_var.set(False)
 
     def new_project(self):
         self.clear_all()
@@ -837,7 +839,8 @@ class App(ctk.CTk):
             "max_days": self.max_days_var.get(), "max_conflict_hours": self.max_conf_var.get(),
             "keep": self._top_n() or 15,
             "my_section": self._my_section, "allow_skip": self.allow_skip_var.get(),
-            "max_skip": self.max_skip_var.get(), "skip_choices": self.skip_choices,
+            "max_skip": self.max_skip_var.get(), "variations": self.variations_var.get(),
+            "skip_choices": self.skip_choices,
         }
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
@@ -866,6 +869,7 @@ class App(ctk.CTk):
             self.my_section_var.set(self._my_section)
             self.allow_skip_var.set(bool(data.get("allow_skip", False)))
             self.max_skip_var.set(str(data.get("max_skip", "1")))
+            self.variations_var.set(bool(data.get("variations", False)))
             self.skip_choices = {str(s): bool(v) for s, v in data.get("skip_choices", {}).items()}
         except (OSError, ValueError, KeyError, TypeError) as ex:
             self.msg("Can't open project", f"That file couldn't be read:\n{ex}", "error")
@@ -961,6 +965,11 @@ class App(ctk.CTk):
         label(mine, "Max courses to skip", 13).grid(row=2, column=0, sticky="w", padx=12, pady=(4, 10))
         optionmenu(mine, self.max_skip_var, ["1", "2", "3", "4", "5", "No limit"], 130).grid(
             row=2, column=1, sticky="w", padx=8, pady=(4, 10))
+        self.variations_var = tk.BooleanVar(value=False)
+        ctk.CTkCheckBox(mine, text="Tabs per skipped subject", variable=self.variations_var,
+                        font=F(13), text_color=TEXT, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                        checkbox_width=20, checkbox_height=20, corner_radius=6
+                        ).grid(row=3, column=0, columnspan=2, sticky="w", padx=12, pady=(0, 10))
         label(right, "Section preferences by year level", 16, "bold").pack(fill="x", padx=16, pady=(14, 0))
         label(right, "Unranked sections mean 'no preference'.", 12, muted=True).pack(
             fill="x", padx=16, pady=(0, 6))
@@ -1164,6 +1173,11 @@ class App(ctk.CTk):
         self.res_tree.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=10)
         sb.pack(side="right", fill="y", padx=(4, 6), pady=10)
         self.res_tree.bind("<<TreeviewSelect>>", self.on_result_select)
+        # tab strip, shown only in per-subject mode; scrolls sideways if the names don't fit
+        self.tab_strip = ctk.CTkScrollableFrame(lcard, orientation="horizontal", height=36,
+                                                fg_color="transparent")
+        self.tab_bar = ctk.CTkSegmentedButton(self.tab_strip, command=self.on_tab, font=F(12))
+        self.tab_bar.pack(side="left")
 
         right = ctk.CTkFrame(self.hpane, fg_color=BG)
         right.grid_columnconfigure(0, weight=1)
@@ -1350,6 +1364,19 @@ class App(ctk.CTk):
         self.detail.insert("1.0", "\n".join(lines))
         self.detail.configure(state="disabled")
 
+    def show_tabs(self):
+        names = [n for n in self.tabs if n]
+        if not names:
+            self.tab_strip.pack_forget()
+            return
+        self.tab_bar.configure(values=names)
+        self.tab_bar.set(names[0])
+        self.tab_strip.pack(side="top", fill="x", padx=10, pady=(10, 0), before=self.res_tree)
+
+    def on_tab(self, name):
+        self.results = self.tabs[name]
+        self.fill_results()
+
     def fill_results(self):
         years = sorted({y for r in self.results for y in r["prefs"]}, key=year_sort_key)
         cols = ["rank", "conflict", "days", "used"] + [f"pref{y}" for y in years]
@@ -1430,11 +1457,20 @@ class App(ctk.CTk):
         self.search_out = {}
         state, stop, out = self.search_state, self.stop_event, self.search_out
 
+        variations = bool(optional) and self.variations_var.get()
+
         def work():
             try:
-                out["best"], out["nodes"], out["cancelled"] = search(
-                    comps, rankings, priority, top_n, max_conf, max_days, stop, state,
-                    keys=keys, optional=optional, max_skip=max_skip)
+                if variations:
+                    tabs, nodes, cancelled = search_by_subject(
+                        comps, rankings, priority, top_n, max_conf, max_days, stop, state,
+                        keys, optional, max_skip)
+                else:
+                    best, nodes, cancelled = search(
+                        comps, rankings, priority, top_n, max_conf, max_days, stop, state,
+                        keys=keys, optional=optional, max_skip=max_skip)
+                    tabs = [("", best)] if best else []
+                out["tabs"], out["nodes"], out["cancelled"] = tabs, nodes, cancelled
             except Exception as ex:  # report in the GUI instead of dying silently
                 out["error"] = f"{type(ex).__name__}: {ex}"
             finally:
@@ -1470,11 +1506,15 @@ class App(ctk.CTk):
             return
         ctx = self.ctx
         self.res_rankings = ctx["rankings"]
-        self.results = []
-        for rank, entry_ in enumerate(out["best"], 1):
-            r = describe(entry_, ctx["keys"], ctx["comps"], ctx["rankings"])
-            r["rank"] = rank
-            self.results.append(r)
+        self.tabs = {}
+        for name, best in out["tabs"]:
+            self.tabs[name] = []
+            for rank, entry_ in enumerate(best, 1):
+                r = describe(entry_, ctx["keys"], ctx["comps"], ctx["rankings"])
+                r["rank"] = rank
+                self.tabs[name].append(r)
+        self.results = next(iter(self.tabs.values()), [])
+        self.show_tabs()
         self.fill_results()
         if not out["cancelled"]:
             self.progress.set(1)
@@ -1485,7 +1525,7 @@ class App(ctk.CTk):
                      "Try relaxing them.")
             return
         note = "  (stopped early - results may not be the very best)" if out["cancelled"] else ""
-        self.status.set(f"Done in {elapsed:.2f}s · {len(self.results)} schedule(s) from "
+        self.status.set(f"Done in {elapsed:.2f}s · {sum(map(len, self.tabs.values()))} schedule(s) from "
                         f"{ctx['total']:,} combinations.{note}")
         self.show_page("results")
 
